@@ -1,0 +1,6 @@
+fastapi>=0.110
+uvicorn>=0.29
+pillow>=10.0
+mss>=9.0
+pywin32>=306
+uiautomation>=2.0

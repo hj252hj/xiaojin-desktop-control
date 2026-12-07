@@ -1,0 +1,10 @@
+config.json
+logs/
+.venv/
+__pycache__/
+*.pyc
+*.bak*
+*.log
+*.png
+*.jpg
+*-out.txt
