@@ -347,23 +347,37 @@ def type_text(body: TypeBody, request: Request):
 
     if engine == "gcu":
         # GCU 引擎：对当前前台窗口用 GCU type_text 输入。
-        # 中文能进 Orca/Marvis 这类吞模拟 Unicode 的应用（2026-12-07 实测）。
+        # GCU type_text 上限 2048（比服务层 10000 更严），先预校验并返回 400。
+        if len(body.text) > gcu_bridge.MAX_TYPE_TEXT:
+            return _err("text 超过 GCU 输入上限 %d 字符" % gcu_bridge.MAX_TYPE_TEXT, 400)
         if body.dry_run:
             payload = {"engine": "gcu", "dry_run": True,
+                       "method": method,
                        "would_type": len(body.text),
-                       "codepoints": [ord(c) for c in body.text[:64]]}
+                       "codepoints": [ord(c) for c in body.text[:64]],
+                       "hex": " ".join("%04X" % ord(c) for c in body.text[:64])}
+            if len(body.text) > 64:
+                payload["codepoints_truncated"] = True
             if warn:
                 payload["encoding_warning"] = warn
+            blocked = _uipi_note()
+            if blocked:
+                payload.update(blocked)
             return _ok(payload)
+        # UIPI 诊断与其他输入分支保持一致
+        blocked = _uipi_note()
         try:
             r = gcu_bridge.CLIENT.type_into(body.text, foreground=True)
         except gcu_bridge.GcuError as e:
-            return _err("GCU 输入失败: %s" % e, 502)
+            return _err("GCU 输入失败: %s" % _safe_error(e),
+                        getattr(e, "http_status", 502))
         except Exception as e:
-            return _err("GCU 输入失败: %s" % e, 502)
+            return _err("GCU 输入失败: %s" % _safe_error(e), 502)
         payload = {"engine": "gcu", "result": r}
         if warn:
             payload["encoding_warning"] = warn
+        if blocked:
+            payload.update(blocked)
         return _ok(payload)
 
     # 注入前探测：打字不会换前台，但放在前面语义更清楚，也避免
@@ -560,18 +574,32 @@ class GcuInvokeBody(BaseModel):
     title: Optional[str] = None
 
 
+def _safe_error(e):
+    """把异常文本里的本机路径脱敏；绝不让 C:\\Users\\... 出现在响应里。"""
+    import re
+    s = str(e)
+    # Windows 盘符绝对路径（反斜杠与正斜杠两种写法）及 UNC 统一替换为占位符
+    s = re.sub(r"[A-Za-z]:[\\/][^\s\"']+", "<path>", s)
+    s = re.sub(r"\\\\[^\s\"']+", "<path>", s)
+    return s
+
+
 def _gcu_guard(fn):
     try:
         return _ok(fn())
     except gcu_bridge.GcuError as e:
-        return _err("GCU: %s" % e, 502)
+        return _err("GCU: %s" % _safe_error(e), getattr(e, "http_status", 502))
     except Exception as e:
-        return _err("GCU 桥异常: %s" % e, 502)
+        return _err("GCU 桥异常: %s" % _safe_error(e), 502)
 
 
 @app.get("/gcu/health")
 def gcu_health():
-    return _ok(gcu_bridge.CLIENT.health())
+    result = gcu_bridge.CLIENT.health()
+    if not result.get("reachable"):
+        # 不可达用 502 表达，避免 200 ok + reachable=false 的语义混乱
+        return _err("GCU: %s" % _safe_error(result.get("error") or "服务不可达"), 502)
+    return _ok(result)
 
 
 @app.post("/gcu/background_write")
@@ -582,8 +610,8 @@ def gcu_background_write(body: GcuWriteBody):
     """
     if not body.text:
         return _err("text 为空")
-    if len(body.text) > CFG["max_text_length"]:
-        return _err("text 超过 %d 字符" % CFG["max_text_length"])
+    if len(body.text) > gcu_bridge.MAX_BACKGROUND_TEXT:
+        return _err("text 超过 GCU 后台写入上限 %d 字符" % gcu_bridge.MAX_BACKGROUND_TEXT, 400)
     if not body.process and not body.title:
         return _err("process 与 title 至少给一个")
     return _gcu_guard(lambda: gcu_bridge.CLIENT.background_write(
@@ -596,8 +624,8 @@ def gcu_type(body: GcuTypeBody):
     """用 GCU type_text 输入（前台操作，中文可进 Orca/Marvis）。"""
     if not body.text:
         return _err("text 为空")
-    if len(body.text) > CFG["max_text_length"]:
-        return _err("text 超过 %d 字符" % CFG["max_text_length"])
+    if len(body.text) > gcu_bridge.MAX_TYPE_TEXT:
+        return _err("text 超过 GCU 输入上限 %d 字符" % gcu_bridge.MAX_TYPE_TEXT, 400)
     if not body.foreground and not body.process and not body.title:
         return _err("process/title 至少给一个，或 foreground=true")
     return _gcu_guard(lambda: gcu_bridge.CLIENT.type_into(
@@ -612,7 +640,7 @@ def gcu_inspect(body: GcuInspectBody):
         return _err("process 与 title 至少给一个")
     return _gcu_guard(lambda: gcu_bridge.CLIENT.inspect(
         process=body.process, title=body.title,
-        max_nodes=max(10, min(body.max_nodes, 200))))
+        max_nodes=max(10, min(body.max_nodes, CFG["max_nodes"]))))
 
 
 @app.post("/gcu/invoke")
